@@ -8,6 +8,7 @@ import 'package:opencv_dart/opencv.dart' as cv;
 
 import 'pipeline/pipeline.dart';
 import 'pipeline/segmenter.dart';
+import 'pipeline/types.dart';
 import 'scan_outcome.dart';
 
 const _modelAsset = 'assets/fairscan-segmentation-model.tflite';
@@ -116,11 +117,38 @@ class ScanService {
     );
   }
 
-  Future<ScanOutcome> scan(Uint8List photoBytes) {
+  /// Scan a photo, either with the printed marker or marker-free.
+  ///
+  /// [useMarker] false runs the pipeline with rotation 0, for photos that are
+  /// already upright and carry no marker.
+  Future<ScanOutcome> scan(Uint8List photoBytes, {bool useMarker = true}) {
     final id = _nextId++;
     final completer = Completer<ScanOutcome>();
     _pending[id] = completer;
-    _commands.send(_ScanJob(id, photoBytes));
+    _commands.send(_ScanJob(id, photoBytes, useMarker));
+    return _awaitScan(id, completer);
+  }
+
+  /// Re-flatten [originalJpeg] from a caller-supplied [quad].
+  ///
+  /// [quad] is 8 doubles (x/y pairs) in [originalJpeg] pixel coordinates and
+  /// [rotation] is the CCW quarter turn that makes the page upright.  The
+  /// worker re-decodes the JPEG it was given; the bytes come back unchanged.
+  Future<ScanOutcome> rescan(
+    Uint8List originalJpeg,
+    List<double> quad,
+    int rotation,
+  ) {
+    final id = _nextId++;
+    final completer = Completer<ScanOutcome>();
+    _pending[id] = completer;
+    _commands.send(
+      _RescanJob(id, originalJpeg, List<double>.of(quad), rotation),
+    );
+    return _awaitScan(id, completer);
+  }
+
+  Future<ScanOutcome> _awaitScan(int id, Completer<ScanOutcome> completer) {
     return completer.future.timeout(
       _scanTimeout,
       onTimeout: () {
@@ -156,10 +184,20 @@ class _ModelFailed {
 }
 
 class _ScanJob {
-  const _ScanJob(this.id, this.photo);
+  const _ScanJob(this.id, this.photo, this.useMarker);
 
   final int id;
   final Uint8List photo;
+  final bool useMarker;
+}
+
+class _RescanJob {
+  const _RescanJob(this.id, this.jpeg, this.quad, this.rotation);
+
+  final int id;
+  final Uint8List jpeg;
+  final List<double> quad;
+  final int rotation;
 }
 
 class _ScanDone {
@@ -198,7 +236,22 @@ Future<void> _scanWorkerMain(SendPort mainPort) async {
         continue;
       }
       try {
-        final outcome = await _scanPhoto(message.photo, activeSegmenter);
+        final outcome = await _scanPhoto(
+          message.photo,
+          activeSegmenter,
+          useMarker: message.useMarker,
+        );
+        mainPort.send(_ScanDone(message.id, outcome));
+      } catch (error) {
+        mainPort.send(_ScanFailed(message.id, '$error'));
+      }
+    } else if (message is _RescanJob) {
+      try {
+        final outcome = _rescanPhoto(
+          message.jpeg,
+          message.quad,
+          message.rotation,
+        );
         mainPort.send(_ScanDone(message.id, outcome));
       } catch (error) {
         mainPort.send(_ScanFailed(message.id, '$error'));
@@ -209,45 +262,23 @@ Future<void> _scanWorkerMain(SendPort mainPort) async {
 
 Future<ScanOutcome> _scanPhoto(
   Uint8List photoBytes,
-  Segmenter segmenter,
-) async {
-  final decoded = img.decodeImage(photoBytes);
-  if (decoded == null) {
-    throw const FormatException('That file is not a photo this app can read.');
-  }
-
+  Segmenter segmenter, {
+  bool useMarker = true,
+}) async {
   // The pipeline expects an upright image, like the Python CLI's EXIF
   // transpose.  Camera and library photos carry their orientation in EXIF.
-  final oriented = img.bakeOrientation(decoded);
-  final rgb = oriented.getBytes(order: img.ChannelOrder.rgb);
-  final photo = cv.Mat.fromList(
-    oriented.height,
-    oriented.width,
-    cv.MatType.CV_8UC3,
-    rgb,
-  );
+  final oriented = _decodePhoto(photoBytes);
+  final photo = _matFromImage(oriented);
   final originalJpeg = img.encodeJpg(oriented, quality: 85);
 
   try {
-    final result = await scan(photo, segmenter);
+    final result = await scan(photo, segmenter, rotation: useMarker ? null : 0);
     try {
-      final quad = result.quad == null
-          ? null
-          : [
-              for (final point in result.quad!) ...[point.x, point.y],
-            ];
-      final scanPng = result.scan == null ? null : _encodePng(result.scan!);
-      return ScanOutcome(
-        ok: result.ok,
-        reason: result.reason,
-        scanPng: scanPng,
-        originalJpeg: originalJpeg,
-        originalWidth: oriented.width,
-        originalHeight: oriented.height,
-        quad: quad,
-        rotation: result.rotation,
-        confidence: result.confidence,
-        timings: result.timings,
+      return outcomeFromResult(
+        result,
+        originalJpeg,
+        oriented.width,
+        oriented.height,
       );
     } finally {
       result.scan?.dispose();
@@ -257,6 +288,77 @@ Future<ScanOutcome> _scanPhoto(
   } finally {
     photo.dispose();
   }
+}
+
+ScanOutcome _rescanPhoto(Uint8List jpegBytes, List<double> quad, int rotation) {
+  final oriented = _decodePhoto(jpegBytes);
+  final photo = _matFromImage(oriented);
+
+  try {
+    final points = [
+      for (var i = 0; i + 1 < quad.length; i += 2) Pt(quad[i], quad[i + 1]),
+    ];
+    final result = scanQuad(photo, points, rotation: rotation);
+    try {
+      // The worker re-decodes the JPEG it is given; the caller's bytes are the
+      // ones to return, so the overlay stays registered with what they sent.
+      return outcomeFromResult(
+        result,
+        jpegBytes,
+        oriented.width,
+        oriented.height,
+      );
+    } finally {
+      result.scan?.dispose();
+      result.flatRgb?.dispose();
+    }
+  } finally {
+    photo.dispose();
+  }
+}
+
+/// Turn a pipeline [ScanResult] into a [ScanOutcome] the UI can hold.
+///
+/// Shared by the marker scan and the manual re-scan: it flattens the quad into
+/// plain doubles and encodes the binarized page as PNG.  [originalJpeg] is
+/// passed through unchanged and [width]/[height] describe it.
+ScanOutcome outcomeFromResult(
+  ScanResult result,
+  Uint8List originalJpeg,
+  int width,
+  int height,
+) {
+  final quad = result.quad == null
+      ? null
+      : [
+          for (final point in result.quad!) ...[point.x, point.y],
+        ];
+  final scanPng = result.scan == null ? null : _encodePng(result.scan!);
+  return ScanOutcome(
+    ok: result.ok,
+    reason: result.reason,
+    scanPng: scanPng,
+    originalJpeg: originalJpeg,
+    originalWidth: width,
+    originalHeight: height,
+    quad: quad,
+    rotation: result.rotation,
+    confidence: result.confidence,
+    timings: result.timings,
+  );
+}
+
+img.Image _decodePhoto(Uint8List bytes) {
+  final decoded = img.decodeImage(bytes);
+  if (decoded == null) {
+    throw const FormatException('That file is not a photo this app can read.');
+  }
+  return img.bakeOrientation(decoded);
+}
+
+cv.Mat _matFromImage(img.Image image) {
+  final rgb = image.getBytes(order: img.ChannelOrder.rgb);
+  return cv.Mat.fromList(image.height, image.width, cv.MatType.CV_8UC3, rgb);
 }
 
 Uint8List _encodePng(cv.Mat image) {

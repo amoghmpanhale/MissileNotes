@@ -60,13 +60,10 @@ void main() {
         expect(result.scan, isNotNull);
         expect(result.flatRgb, isNotNull);
         expect(result.quad, isNotNull);
-        expect(result.timings.keys, containsAll([
-          'marker',
-          'predict',
-          'geometry',
-          'warp',
-          'binarize',
-        ]));
+        expect(
+          result.timings.keys,
+          containsAll(['marker', 'predict', 'geometry', 'warp', 'binarize']),
+        );
 
         final actualQuad = orderCorners(result.quad!);
         final expectedQuad = orderCorners(fixture.quad!);
@@ -78,7 +75,8 @@ void main() {
         expect(
           worst,
           lessThanOrEqualTo(0.01 * diagonal),
-          reason: 'worst corner ${worst.toStringAsFixed(2)} px '
+          reason:
+              'worst corner ${worst.toStringAsFixed(2)} px '
               'vs diagonal ${diagonal.toStringAsFixed(2)} px',
         );
 
@@ -89,11 +87,10 @@ void main() {
           cv.Mat? resized;
           if (actual.rows != expectedShape[0] ||
               actual.cols != expectedShape[1]) {
-            resized = cv.resize(
-              actual,
-              (expectedShape[1], expectedShape[0]),
-              interpolation: cv.INTER_NEAREST,
-            );
+            resized = cv.resize(actual, (
+              expectedShape[1],
+              expectedShape[0],
+            ), interpolation: cv.INTER_NEAREST);
             actual = resized;
           }
           try {
@@ -109,7 +106,8 @@ void main() {
             expect(
               agreement,
               greaterThanOrEqualTo(0.98),
-              reason: 'binary scan agreement '
+              reason:
+                  'binary scan agreement '
                   '${(agreement * 100).toStringAsFixed(2)}%',
             );
           } finally {
@@ -126,4 +124,105 @@ void main() {
       }
     });
   }
+
+  for (final fixture in Fixture.loadNomarker()) {
+    test('Dart and Python agree on ${fixture.name} without a marker', () async {
+      final photo = readRgb(fixture.photo);
+      final result = await scan(
+        photo,
+        FixtureSegmenter(readProb(fixture.probModel!)),
+        rotation: fixture.scanRotation,
+      );
+      try {
+        expect(result.ok, fixture.ok, reason: 'Dart: ${result.reason}');
+        expect(result.rotation, fixture.rotation);
+        // A caller-supplied rotation skips detection entirely.
+        expect(result.timings.keys, isNot(contains('marker')));
+        expect(
+          result.timings.keys,
+          containsAll(['predict', 'geometry', 'warp', 'binarize']),
+        );
+        expect(result.quad, isNotNull);
+
+        expect(
+          worstCornerDistance(result.quad!, fixture.quad!),
+          lessThanOrEqualTo(0.01 * quadDiagonal(fixture.quad!)),
+        );
+        expect(
+          binaryAgreement(result.scan!, fixture.expectedScan!),
+          greaterThanOrEqualTo(0.98),
+        );
+      } finally {
+        photo.dispose();
+        result.scan?.dispose();
+        result.flatRgb?.dispose();
+        result.mask?.dispose();
+      }
+    });
+  }
+
+  for (final fixture in Fixture.loadAll().where((fixture) => fixture.ok)) {
+    test('scanQuad round-trips ${fixture.name} through scan', () async {
+      final photo = readRgb(fixture.photo);
+      final reference = await scan(
+        photo,
+        FixtureSegmenter(readProb(fixture.probModel!)),
+      );
+      try {
+        expect(reference.ok, isTrue, reason: reference.reason);
+        final again = scanQuad(
+          photo,
+          reference.quad!,
+          rotation: reference.rotation,
+        );
+        try {
+          expect(again.ok, isTrue, reason: again.reason);
+          expect(
+            matAgreement(again.scan!, reference.scan!),
+            greaterThanOrEqualTo(0.995),
+          );
+        } finally {
+          again.scan?.dispose();
+          again.flatRgb?.dispose();
+          again.mask?.dispose();
+        }
+      } finally {
+        photo.dispose();
+        reference.scan?.dispose();
+        reference.flatRgb?.dispose();
+        reference.mask?.dispose();
+      }
+    });
+  }
+
+  test('scan with a given rotation has no marker timing', () async {
+    final fixture = Fixture.loadAll().first;
+    final photo = readRgb(fixture.photo);
+    final result = await scan(
+      photo,
+      FixtureSegmenter(readProb(fixture.probModel!)),
+      rotation: fixture.rotation,
+    );
+    try {
+      expect(result.ok, isTrue, reason: result.reason);
+      expect(result.timings.keys, isNot(contains('marker')));
+    } finally {
+      photo.dispose();
+      result.scan?.dispose();
+      result.flatRgb?.dispose();
+      result.mask?.dispose();
+    }
+  });
+
+  test('scan with a non-quarter-turn rotation throws', () async {
+    final photo = cv.Mat.zeros(10, 10, cv.MatType.CV_8UC3);
+    try {
+      await expectLater(
+        scan(photo, ExplodingSegmenter(), rotation: 45),
+        throwsArgumentError,
+      );
+    } finally {
+      photo.dispose();
+    }
+  });
 }

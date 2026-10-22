@@ -61,7 +61,13 @@ class _HomeScreenState extends State<HomeScreen> {
       return;
     }
     await Navigator.of(context).push(
-      MaterialPageRoute<void>(builder: (_) => ResultScreen(outcome: result)),
+      MaterialPageRoute<void>(
+        builder: (_) => ResultScreen(
+          outcome: result,
+          onRescan: (jpeg, quad, rotation) async =>
+              (await _ensureWorker()).rescan(jpeg, quad, rotation),
+        ),
+      ),
     );
   }
 

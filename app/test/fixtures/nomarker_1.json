@@ -1,0 +1,49 @@
+{
+  "index": 1,
+  "photo": "nomarker_1_photo.png",
+  "photo_shape": [
+    760,
+    614,
+    3
+  ],
+  "prob_model": "nomarker_1_prob_model.png",
+  "model_shape": [
+    614,
+    760
+  ],
+  "expected_scan": "nomarker_1_expected.png",
+  "ok": true,
+  "reason": "ok (ruled lines)",
+  "rotation": 0,
+  "quad": [
+    [
+      96.00001525878906,
+      92.54765319824219
+    ],
+    [
+      516.8563232421875,
+      101.33941650390625
+    ],
+    [
+      518.3828125,
+      657.7301635742188
+    ],
+    [
+      95.99998474121094,
+      662.9241333007812
+    ]
+  ],
+  "confidence": 0.9940077944669321,
+  "scan_shape": [
+    563,
+    422
+  ],
+  "flat_shape": [
+    563,
+    422,
+    3
+  ],
+  "threshold": 0.5,
+  "mode": "nomarker",
+  "scan_rotation": 0
+}

@@ -22,10 +22,9 @@ import pillow_heif
 import tkinter as tk
 from PIL import Image, ImageOps, ImageTk
 
-from missilenotes.enhance import binarize
-from missilenotes.geometry import order_corners, warp
+from missilenotes.geometry import order_corners
 from missilenotes.marker import rotate_image, rotate_points
-from missilenotes.pipeline import ScanResult, scan
+from missilenotes.pipeline import ScanResult, scan, scan_quad
 from missilenotes.segment import Segmenter
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -69,10 +68,15 @@ def quad_for_editing(
 def flatten_page(
     image_rgb: np.ndarray, quad: np.ndarray, binary: bool = False
 ) -> np.ndarray:
-    """Warp ``quad`` flat and return grayscale or binarized ink-on-white."""
-    flat = warp(image_rgb, order_corners(quad))
-    gray = cv2.cvtColor(flat, cv2.COLOR_RGB2GRAY)
-    return binarize(gray) if binary else gray
+    """Warp ``quad`` flat and return grayscale or binarized ink-on-white.
+
+    ``image_rgb`` is the upright photo and ``quad`` is in its coordinates, so
+    :func:`scan_quad` runs with no further rotation.
+    """
+    result = scan_quad(image_rgb, quad, binarize_output=binary)
+    if binary:
+        return result.scan
+    return cv2.cvtColor(result.flat_rgb, cv2.COLOR_RGB2GRAY)
 
 
 @dataclass

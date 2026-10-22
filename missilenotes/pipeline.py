@@ -27,7 +27,7 @@ import numpy as np
 
 from .enhance import binarize, normalize_illumination
 from .enhance import remove_rules as remove_rule_lines
-from .geometry import page_quad, warp
+from .geometry import order_corners, page_quad, warp
 from .marker import (
     Marker,
     detect_marker,
@@ -155,26 +155,14 @@ def scan(
 
     quad_original = rotate_points(quad_result.quad, -rotation, upright.shape)
 
-    start = time.perf_counter()
-    flat_rgb = warp(upright, quad_result.quad)
-    timings["warp"] = _elapsed_ms(start)
-
-    scan_image = None
-    if binarize_output:
-        flat_gray = cv2.cvtColor(flat_rgb, cv2.COLOR_RGB2GRAY)
-        if normalize:
-            start = time.perf_counter()
-            flat_gray = normalize_illumination(flat_gray)
-            timings["normalize"] = _elapsed_ms(start)
-
-        start = time.perf_counter()
-        scan_image = binarize(flat_gray)
-        timings["binarize"] = _elapsed_ms(start)
-
-        if remove_rules:
-            start = time.perf_counter()
-            scan_image = remove_rule_lines(flat_rgb, scan_image)
-            timings["remove_rules"] = _elapsed_ms(start)
+    flat_rgb, scan_image = _warp_and_binarize(
+        upright,
+        quad_result.quad,
+        timings,
+        binarize_output=binarize_output,
+        normalize=normalize,
+        remove_rules=remove_rules,
+    )
 
     return ScanResult(
         True,
@@ -186,6 +174,61 @@ def scan(
         quad_result.confidence,
         timings,
         mask_original,
+    )
+
+
+def scan_quad(
+    img_rgb: np.ndarray,
+    quad: np.ndarray,
+    rotation: int = 0,
+    *,
+    binarize_output: bool = True,
+) -> ScanResult:
+    """Flatten a page from a caller-supplied quad, skipping detection.
+
+    This is the manual half of :func:`scan`: it flattens the page described by
+    ``quad`` in the original photo's pixel coordinates without a segmenter or
+    marker. ``quad`` is four points in any order; ``rotation`` is the CCW
+    multiple of 90 that makes the page upright, the same value
+    :class:`ScanResult.rotation` carries. It exists so callers can flatten a
+    quad the user dragged in an editor and re-scan it after a re-orientation.
+
+    Never raises for a bad quad: a non-convex, too-small, or far-outside quad
+    returns ``ok=False`` with a human-readable reason. Only programmer errors
+    (wrong image dtype/shape or ``rotation``) raise. On success ``quad`` is the
+    ordered quad mapped back into the original photo's coordinates, so it
+    round-trips through :func:`scan`.
+    """
+    img_rgb = _validate(img_rgb)
+    quad = np.asarray(quad, np.float64)
+    if quad.shape != (4, 2):
+        raise ValueError(f"quad must be (4, 2) points, got {quad.shape}")
+    if rotation % 90:
+        raise ValueError(f"rotation must be a multiple of 90, got {rotation}")
+    rotation %= 360
+
+    timings: dict[str, float] = {}
+    upright = rotate_image(img_rgb, rotation)
+    upright_quad = order_corners(rotate_points(quad, rotation, img_rgb.shape))
+
+    reason = _quad_problem(upright_quad, upright.shape[:2])
+    if reason is not None:
+        return ScanResult(False, reason, None, None, None, rotation, 0.0, timings)
+
+    flat_rgb, scan_image = _warp_and_binarize(
+        upright, upright_quad, timings, binarize_output=binarize_output
+    )
+    quad_original = rotate_points(upright_quad, -rotation, upright.shape)
+
+    return ScanResult(
+        True,
+        "manual quad",
+        scan_image,
+        flat_rgb,
+        quad_original,
+        rotation,
+        1.0,
+        timings,
     )
 
 
@@ -213,6 +256,71 @@ def debug_overlay(img_rgb: np.ndarray, result: ScanResult) -> np.ndarray:
         cv2.polylines(out, [corners], True, (255, 0, 255), 2)
 
     return out
+
+
+def _warp_and_binarize(
+    upright: np.ndarray,
+    quad: np.ndarray,
+    timings: dict[str, float],
+    *,
+    binarize_output: bool,
+    normalize: bool = False,
+    remove_rules: bool = False,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Warp an ordered upright quad flat and optionally binarize it.
+
+    Shared by :func:`scan` and :func:`scan_quad` so detected and manual quads
+    go through exactly the same warp and threshold. ``timings`` is updated in
+    place; ``normalize``/``remove_rules`` only apply when binarizing.
+    """
+    start = time.perf_counter()
+    flat_rgb = warp(upright, quad)
+    timings["warp"] = _elapsed_ms(start)
+
+    scan_image = None
+    if binarize_output:
+        flat_gray = cv2.cvtColor(flat_rgb, cv2.COLOR_RGB2GRAY)
+        if normalize:
+            start = time.perf_counter()
+            flat_gray = normalize_illumination(flat_gray)
+            timings["normalize"] = _elapsed_ms(start)
+
+        start = time.perf_counter()
+        scan_image = binarize(flat_gray)
+        timings["binarize"] = _elapsed_ms(start)
+
+        if remove_rules:
+            start = time.perf_counter()
+            scan_image = remove_rule_lines(flat_rgb, scan_image)
+            timings["remove_rules"] = _elapsed_ms(start)
+
+    return flat_rgb, scan_image
+
+
+def _quad_problem(quad: np.ndarray, shape: tuple[int, int]) -> str | None:
+    """Reason an ordered quad cannot be flattened, or ``None`` if it can.
+
+    ``shape`` is the (H, W) of the image the quad lives in. A quad is unusable
+    when it is not convex, covers under 1% of the image, or has a corner more
+    than one pixel outside the image bounds.
+    """
+    poly = np.asarray(quad, np.float32).reshape(-1, 1, 2)
+    if not cv2.isContourConvex(poly):
+        return "quad is not convex"
+    height, width = shape
+    area = abs(float(cv2.contourArea(poly)))
+    if area < 0.01 * height * width:
+        return f"quad area {area:.0f}px is under 1% of the image"
+    tol = 1.0
+    x, y = quad[:, 0], quad[:, 1]
+    if (
+        (x < -tol).any()
+        or (x > width - 1 + tol).any()
+        or (y < -tol).any()
+        or (y > height - 1 + tol).any()
+    ):
+        return "quad extends more than 1px outside the image"
+    return None
 
 
 def _validate(img_rgb: np.ndarray) -> np.ndarray:

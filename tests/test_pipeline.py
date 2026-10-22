@@ -15,7 +15,7 @@ import pytest
 
 from missilenotes.enhance import binarize
 from missilenotes.geometry import order_corners
-from missilenotes.pipeline import ScanResult, scan
+from missilenotes.pipeline import ScanResult, scan, scan_quad
 from tests.synth import PAGE_H, PAGE_W, _placement, synthetic_page
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -283,3 +283,93 @@ def test_given_rotation_must_be_a_quarter_turn():
     synth = synthetic_page(with_marker=False)
     with pytest.raises(ValueError):
         scan(synth.image, ExplodingSegmenter(), rotation=45)
+
+
+@pytest.mark.parametrize("rotation", ROTATIONS)
+def test_scan_quad_matches_scan_on_its_own_quad(rotation):
+    synth = synthetic_page(rotation=rotation, seed=6)
+    reference = scan(synth.image, GroundTruthSegmenter(synth))
+    assert reference.ok, reference.reason
+
+    result = scan_quad(synth.image, reference.quad, reference.rotation)
+
+    assert result.ok, result.reason
+    assert result.reason == "manual quad"
+    assert result.rotation == reference.rotation
+    assert result.confidence == 1.0
+    assert result.mask is None
+    assert result.timings["warp"] >= 0.0
+    assert result.timings["binarize"] >= 0.0
+    assert np.array_equal(result.scan, reference.scan)
+    # The quad makes a round trip through rotate_points, whose float32 cast
+    # loses up to a ULP for non-zero rotations; that can shift a warped colour
+    # sample by one level, so allow a single level of difference.
+    assert result.flat_rgb.shape == reference.flat_rgb.shape
+    assert int(
+        np.abs(result.flat_rgb.astype(int) - reference.flat_rgb.astype(int)).max()
+    ) <= 1
+    assert np.array_equal(
+        order_corners(result.quad), order_corners(reference.quad)
+    )
+
+
+@pytest.mark.parametrize("rotation", ROTATIONS)
+def test_scan_quad_is_independent_of_corner_order(rotation):
+    synth = synthetic_page(rotation=rotation, seed=6)
+    reference = scan(synth.image, GroundTruthSegmenter(synth))
+    assert reference.ok, reference.reason
+
+    straight = scan_quad(synth.image, reference.quad, reference.rotation)
+    shuffled = scan_quad(
+        synth.image, reference.quad[[2, 0, 3, 1]], reference.rotation
+    )
+
+    assert straight.ok and shuffled.ok
+    assert np.array_equal(shuffled.scan, straight.scan)
+    assert np.array_equal(shuffled.flat_rgb, straight.flat_rgb)
+    assert np.array_equal(shuffled.quad, straight.quad)
+
+
+def test_scan_quad_rejects_bad_quads():
+    synth = synthetic_page(seed=3)
+    height, width = synth.image.shape[:2]
+
+    bowtie = np.array(
+        [
+            [0, 0],
+            [width - 1, 0],
+            [width / 2, 0.1 * height],
+            [width / 2, height - 1],
+        ],
+        np.float32,
+    )
+    tiny = np.array([[10, 10], [14, 10], [14, 14], [10, 14]], np.float32)
+    outside = np.array(
+        [
+            [-80, -80],
+            [width + 80, -80],
+            [width + 80, height + 80],
+            [-80, height + 80],
+        ],
+        np.float32,
+    )
+
+    for quad in (bowtie, tiny, outside):
+        result = scan_quad(synth.image, quad, 0)
+        assert result.ok is False, quad
+        assert result.reason
+        assert result.scan is None
+        assert result.flat_rgb is None
+        assert result.quad is None
+
+
+def test_scan_quad_rotation_must_be_a_quarter_turn():
+    synth = synthetic_page(seed=3)
+    with pytest.raises(ValueError):
+        scan_quad(synth.image, synth.quad, 45)
+
+
+def test_scan_quad_quad_must_be_four_points():
+    synth = synthetic_page(seed=3)
+    with pytest.raises(ValueError):
+        scan_quad(synth.image, np.zeros((3, 2), np.float32), 0)

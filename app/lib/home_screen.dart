@@ -6,8 +6,24 @@ import 'result_screen.dart';
 import 'scan_outcome.dart';
 import 'scan_service.dart';
 
+typedef PickPhoto = Future<Uint8List?> Function(ImageSource source);
+typedef ScanPhoto = Future<ScanOutcome> Function(
+  Uint8List bytes, {
+  required bool useMarker,
+});
+
 class HomeScreen extends StatefulWidget {
-  const HomeScreen({super.key});
+  const HomeScreen({super.key, this.pickPhoto, this.scanPhoto});
+
+  /// Opens the camera or library and returns the photo bytes.
+  ///
+  /// Defaults to [ImagePicker]; tests can supply a fake.
+  final PickPhoto? pickPhoto;
+
+  /// Scans the photo, honouring the chosen marker mode.
+  ///
+  /// Defaults to the long-lived [ScanService] worker; tests can supply a fake.
+  final ScanPhoto? scanPhoto;
 
   @override
   State<HomeScreen> createState() => _HomeScreenState();
@@ -17,7 +33,24 @@ class _HomeScreenState extends State<HomeScreen> {
   final ImagePicker _picker = ImagePicker();
   Future<ScanService>? _worker;
   bool _busy = false;
+  bool _useMarker = true;
   String _progress = '';
+
+  PickPhoto get _pickPhoto => widget.pickPhoto ?? _pick;
+
+  Future<Uint8List?> _pick(ImageSource source) async {
+    final picked = await _picker.pickImage(source: source);
+    return picked?.readAsBytes();
+  }
+
+  Future<ScanOutcome> _scan(Uint8List bytes, {required bool useMarker}) async {
+    final scanPhoto = widget.scanPhoto;
+    if (scanPhoto != null) {
+      return scanPhoto(bytes, useMarker: useMarker);
+    }
+    final worker = await _ensureWorker();
+    return worker.scan(bytes, useMarker: useMarker);
+  }
 
   Future<ScanService> _ensureWorker() => _worker ??= ScanService.start();
 
@@ -32,16 +65,15 @@ class _HomeScreenState extends State<HomeScreen> {
           : 'Opening photo library…';
     });
 
+    final useMarker = _useMarker;
     ScanOutcome? outcome;
     try {
-      final picked = await _picker.pickImage(source: source);
-      if (picked != null) {
+      final bytes = await _pickPhoto(source);
+      if (bytes != null) {
         if (mounted) {
           setState(() => _progress = 'Scanning page…');
         }
-        final bytes = await picked.readAsBytes();
-        final worker = await _ensureWorker();
-        outcome = await worker.scan(bytes);
+        outcome = await _scan(bytes, useMarker: useMarker);
       }
     } catch (error) {
       // A failed start leaves a dead future in the cache; try again next time.
@@ -97,12 +129,36 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
                 const SizedBox(height: 8),
                 Text(
-                  'Print the MissileNotes marker, stick it on a page corner, '
-                  'then photograph the page.',
+                  _useMarker
+                      ? 'Print the MissileNotes marker, stick it on a page '
+                            'corner, then photograph the page.'
+                      : 'Photograph the page flat and upright, with all four '
+                            'corners in view. You can fix the corners after '
+                            'scanning.',
                   style: textTheme.bodyMedium,
                   textAlign: TextAlign.center,
                 ),
-                const SizedBox(height: 40),
+                const SizedBox(height: 24),
+                SegmentedButton<bool>(
+                  segments: const [
+                    ButtonSegment(
+                      value: true,
+                      label: Text('Marker'),
+                      icon: Icon(Icons.qr_code_2),
+                    ),
+                    ButtonSegment(
+                      value: false,
+                      label: Text('No marker'),
+                      icon: Icon(Icons.crop_free),
+                    ),
+                  ],
+                  selected: {_useMarker},
+                  onSelectionChanged: _busy
+                      ? null
+                      : (selection) =>
+                            setState(() => _useMarker = selection.first),
+                ),
+                const SizedBox(height: 16),
                 FilledButton.icon(
                   onPressed: () => _pickAndScan(ImageSource.camera),
                   icon: const Icon(Icons.photo_camera_outlined),

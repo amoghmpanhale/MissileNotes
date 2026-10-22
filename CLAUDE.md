@@ -14,14 +14,15 @@ there first, then port and refresh the parity fixtures.
 
 - `app/` — Flutter iOS + Android app. `lib/pipeline/` is the Dart port;
   `lib/scan_service.dart` runs scans on a worker isolate; `home_screen.dart` /
-  `result_screen.dart` are capture → scan → share. `test/fixtures/` holds
-  parity fixtures from `scripts/export_fixtures.py`. Test with
-  `flutter test --concurrency=1` (the real-model test skips on Linux).
+  `result_screen.dart` (with `quad_editor.dart`) are capture → scan → share.
+  `test/fixtures/` holds parity fixtures from `scripts/export_fixtures.py`.
+  Test with `flutter test --concurrency=1` (the real-model test skips on
+  Linux).
 
 - `missilenotes/` — the reference pipeline: `marker.py` (ArUco + rotation),
   `geometry.py` (mask → page quad → warp), `enhance.py` (binarize),
-  `segment.py` (`.pt`/`.tflite` segmenter), `pipeline.py` (`scan`),
-  `__main__.py` (CLI).
+  `segment.py` (`.pt`/`.tflite` segmenter), `pipeline.py` (`scan`,
+  `scan_quad`), `__main__.py` (CLI).
 - `scripts/eval.py` — folder eval: `results.csv` + `contact_sheet.png`.
 - `scripts/smartdoc.py` — ICDAR'15 SmartDoc benchmark (`fetch`, `run`); data
   lands in gitignored `experiments/data/smartdoc/`, reports in `eval_out/`.

@@ -22,10 +22,9 @@ import pillow_heif
 import tkinter as tk
 from PIL import Image, ImageOps, ImageTk
 
-from missilenotes.enhance import binarize
-from missilenotes.geometry import order_corners, warp
+from missilenotes.geometry import order_corners
 from missilenotes.marker import rotate_image, rotate_points
-from missilenotes.pipeline import ScanResult, scan
+from missilenotes.pipeline import ScanResult, scan, scan_quad
 from missilenotes.segment import Segmenter
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -66,13 +65,26 @@ def quad_for_editing(
     )
 
 
+class QuadRejected(Exception):
+    """A dragged quad cannot be flattened; the message is shown to the user."""
+
+
 def flatten_page(
     image_rgb: np.ndarray, quad: np.ndarray, binary: bool = False
 ) -> np.ndarray:
-    """Warp ``quad`` flat and return grayscale or binarized ink-on-white."""
-    flat = warp(image_rgb, order_corners(quad))
-    gray = cv2.cvtColor(flat, cv2.COLOR_RGB2GRAY)
-    return binarize(gray) if binary else gray
+    """Warp ``quad`` flat and return grayscale or binarized ink-on-white.
+
+    ``image_rgb`` is the upright photo and ``quad`` is in its coordinates, so
+    :func:`scan_quad` runs with no further rotation. Raises
+    :class:`QuadRejected` when the quad is unusable (e.g. the user crossed two
+    corners into a bow-tie).
+    """
+    result = scan_quad(image_rgb, quad, binarize_output=binary)
+    if not result.ok:
+        raise QuadRejected(result.reason)
+    if binary:
+        return result.scan
+    return cv2.cvtColor(result.flat_rgb, cv2.COLOR_RGB2GRAY)
 
 
 @dataclass
@@ -140,20 +152,25 @@ class Editor:
 
     def render(self) -> None:
         page = self._load(self.index)
-        view = "preview" if self.mode == "warp" else "edit"
         note = "" if page.result.ok else f"  [auto failed: {page.result.reason}]"
+        status = (
+            "drag corners | Enter: preview | Left/Right: photo | "
+            "b: binarize | s: save"
+        )
+        if self.mode == "warp":
+            failure = self._show_warp(page)
+            if failure is not None:
+                self.mode = "edit"
+                self._show_edit(page)
+                status = f"cannot preview: {failure}"
+        else:
+            self._show_edit(page)
+        view = "preview" if self.mode == "warp" else "edit"
         self.root.title(
             f"{self.index + 1}/{len(self.paths)}  {page.path.name}  "
             f"({view}){note}"
         )
-        if self.mode == "warp":
-            self._show_warp(page)
-        else:
-            self._show_edit(page)
-        self.status.set(
-            "drag corners | Enter: preview | Left/Right: photo | "
-            "b: binarize | s: save"
-        )
+        self.status.set(status)
 
     def _show_edit(self, page: Page) -> None:
         h, w = page.image.shape[:2]
@@ -173,8 +190,12 @@ class Editor:
                 x - 6, y - 6, x + 6, y + 6, fill="yellow", outline="black"
             )
 
-    def _show_warp(self, page: Page) -> None:
-        flat = flatten_page(page.image, page.quad, self.binary)
+    def _show_warp(self, page: Page) -> str | None:
+        """Draw the flattened page; return a reason if the quad is rejected."""
+        try:
+            flat = flatten_page(page.image, page.quad, self.binary)
+        except QuadRejected as exc:
+            return str(exc)
         display = Image.fromarray(flat)
         scale = min(MAX_W / display.width, MAX_H / display.height, 1.0)
         display = display.resize(
@@ -186,6 +207,7 @@ class Editor:
         self.canvas.create_image(
             MAX_W // 2, MAX_H // 2, anchor="center", image=self._photo
         )
+        return None
 
     def step(self, delta: int) -> None:
         self.index = max(0, min(len(self.paths) - 1, self.index + delta))
@@ -205,7 +227,12 @@ class Editor:
 
     def save(self) -> None:
         page = self._load(self.index)
-        output = flatten_page(page.image, page.quad, self.binary)
+        try:
+            output = flatten_page(page.image, page.quad, self.binary)
+        except QuadRejected as exc:
+            self.mode = "edit"
+            self.status.set(f"cannot save: {exc}")
+            return
         path = page.path.with_name(f"{page.path.stem}_scan.png")
         Image.fromarray(output).save(path)
         self.status.set(f"saved {path}")

@@ -1,28 +1,54 @@
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 
+import 'quad_editor.dart';
 import 'scan_outcome.dart';
 
+/// Re-flatten [originalJpeg] from [quad], which is 8 doubles (TL, TR, BR, BL
+/// as x/y pairs) in the photo's pixel coordinates, applying a counter-clockwise
+/// [rotation].  Returns a fresh [ScanOutcome].
+typedef RescanCallback = Future<ScanOutcome> Function(
+  Uint8List originalJpeg,
+  List<double> quad,
+  int rotation,
+);
+
 class ResultScreen extends StatefulWidget {
-  const ResultScreen({super.key, required this.outcome, this.onRetry});
+  const ResultScreen({
+    super.key,
+    required this.outcome,
+    this.onRetry,
+    this.onRescan,
+  });
 
   final ScanOutcome outcome;
 
   /// Called by "Try again".  When absent the screen simply pops.
   final VoidCallback? onRetry;
 
+  /// Re-flattens the original photo from a caller-supplied quad.  When absent
+  /// the corner editing and rotate controls are hidden.
+  final RescanCallback? onRescan;
+
   @override
   State<ResultScreen> createState() => _ResultScreenState();
 }
 
 class _ResultScreenState extends State<ResultScreen> {
+  late ScanOutcome _outcome = widget.outcome;
   bool _showOriginal = false;
+  bool _busy = false;
+  bool _manualEdit = false;
 
   bool get _canShowOriginal =>
-      widget.outcome.originalJpeg != null && widget.outcome.quad != null;
+      _outcome.originalJpeg != null && _outcome.quad != null;
+
+  bool get _canRescan =>
+      widget.onRescan != null && _outcome.originalJpeg != null;
 
   void _retry() {
     final onRetry = widget.onRetry;
@@ -34,7 +60,7 @@ class _ResultScreenState extends State<ResultScreen> {
   }
 
   Future<void> _share() async {
-    final bytes = widget.outcome.scanPng;
+    final bytes = _outcome.scanPng;
     if (bytes == null) {
       return;
     }
@@ -55,26 +81,82 @@ class _ResultScreenState extends State<ResultScreen> {
       if (!mounted) {
         return;
       }
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Could not share the scan: $error')),
-      );
+      _showSnack('Could not share the scan: $error');
     }
+  }
+
+  /// Re-flatten the photo from [quad] and [rotation], swapping in the result.
+  ///
+  /// On failure the edits stay on screen and the reason is surfaced in a
+  /// SnackBar; on success the screen switches to the new scan.
+  Future<void> _rescanWith(List<double> quad, int rotation) async {
+    final onRescan = widget.onRescan;
+    final jpeg = _outcome.originalJpeg;
+    if (onRescan == null || jpeg == null || _busy) {
+      return;
+    }
+    setState(() => _busy = true);
+    try {
+      final result = await onRescan(jpeg, quad, rotation);
+      if (!mounted) {
+        return;
+      }
+      if (result.ok) {
+        setState(() {
+          _outcome = result;
+          _busy = false;
+          _showOriginal = false;
+          _manualEdit = false;
+        });
+      } else {
+        setState(() => _busy = false);
+        _showSnack(result.reason);
+      }
+    } catch (error) {
+      if (!mounted) {
+        return;
+      }
+      setState(() => _busy = false);
+      _showSnack('$error');
+    }
+  }
+
+  void _rotate() {
+    final quad = _outcome.quad;
+    if (quad == null) {
+      return;
+    }
+    _rescanWith(List<double>.of(quad), (_outcome.rotation + 270) % 360);
+  }
+
+  void _showSnack(String message) {
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  /// A quad inset 10% from each edge, for a page with no detected corners.
+  List<double> _insetQuad() {
+    final width = _outcome.originalWidth.toDouble();
+    final height = _outcome.originalHeight.toDouble();
+    final dx = width * 0.1;
+    final dy = height * 0.1;
+    return [dx, dy, width - dx, dy, width - dx, height - dy, dx, height - dy];
   }
 
   @override
   Widget build(BuildContext context) {
-    final outcome = widget.outcome;
     return Scaffold(
-      appBar: AppBar(title: Text(outcome.ok ? 'Scan' : 'Scan failed')),
+      appBar: AppBar(title: Text(_outcome.ok ? 'Scan' : 'Scan failed')),
       body: SafeArea(
-        child: outcome.ok ? _buildSuccess(context) : _buildFailure(context),
+        child: _outcome.ok ? _buildSuccess(context) : _buildFailure(context),
       ),
     );
   }
 
   Widget _buildSuccess(BuildContext context) {
-    final outcome = widget.outcome;
+    final outcome = _outcome;
     final textTheme = Theme.of(context).textTheme;
+    final editing = _showOriginal && _canRescan;
     return Column(
       children: [
         Padding(
@@ -105,7 +187,9 @@ class _ResultScreenState extends State<ResultScreen> {
                 borderRadius: BorderRadius.circular(12),
                 border: Border.all(color: Theme.of(context).dividerColor),
               ),
-              child: _showOriginal
+              child: editing
+                  ? _buildEditor(outcome)
+                  : _showOriginal
                   ? _DebugOverlay(outcome: outcome)
                   : Image.memory(
                       outcome.scanPng!,
@@ -128,15 +212,31 @@ class _ResultScreenState extends State<ResultScreen> {
                   label: const Text('Share'),
                 ),
               ),
-              if (_canShowOriginal)
-                TextButton.icon(
-                  onPressed: () =>
-                      setState(() => _showOriginal = !_showOriginal),
-                  icon: Icon(
-                    _showOriginal ? Icons.description : Icons.photo_outlined,
-                  ),
-                  label: Text(_showOriginal ? 'Show scan' : 'Show original'),
-                ),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  if (_canShowOriginal)
+                    TextButton.icon(
+                      onPressed: () =>
+                          setState(() => _showOriginal = !_showOriginal),
+                      icon: Icon(
+                        _showOriginal
+                            ? Icons.description
+                            : Icons.photo_outlined,
+                      ),
+                      label: Text(
+                        _showOriginal ? 'Show scan' : 'Show original',
+                      ),
+                    ),
+                  if (_canRescan && outcome.quad != null)
+                    IconButton(
+                      key: const Key('rotate-button'),
+                      tooltip: 'Rotate 90°',
+                      onPressed: _busy ? null : _rotate,
+                      icon: const Icon(Icons.rotate_right),
+                    ),
+                ],
+              ),
             ],
           ),
         ),
@@ -144,7 +244,23 @@ class _ResultScreenState extends State<ResultScreen> {
     );
   }
 
+  Widget _buildEditor(ScanOutcome outcome) {
+    return QuadEditor(
+      imageBytes: outcome.originalJpeg!,
+      imageSize: Size(
+        outcome.originalWidth.toDouble(),
+        outcome.originalHeight.toDouble(),
+      ),
+      initialQuad: outcome.quad!,
+      busy: _busy,
+      onApply: (quad) => _rescanWith(quad, outcome.rotation),
+    );
+  }
+
   Widget _buildFailure(BuildContext context) {
+    if (_manualEdit && _canRescan) {
+      return _buildFailureEditor();
+    }
     final textTheme = Theme.of(context).textTheme;
     return Center(
       child: Padding(
@@ -165,19 +281,66 @@ class _ResultScreenState extends State<ResultScreen> {
             ),
             const SizedBox(height: 8),
             Text(
-              widget.outcome.reason,
+              _outcome.reason,
               style: textTheme.bodyMedium,
               textAlign: TextAlign.center,
             ),
             const SizedBox(height: 24),
-            FilledButton.icon(
-              onPressed: _retry,
-              icon: const Icon(Icons.refresh),
-              label: const Text('Try again'),
+            Wrap(
+              spacing: 12,
+              runSpacing: 8,
+              alignment: WrapAlignment.center,
+              children: [
+                FilledButton.icon(
+                  onPressed: _retry,
+                  icon: const Icon(Icons.refresh),
+                  label: const Text('Try again'),
+                ),
+                if (_canRescan)
+                  OutlinedButton.icon(
+                    key: const Key('set-corners-manually'),
+                    onPressed: _busy
+                        ? null
+                        : () => setState(() => _manualEdit = true),
+                    icon: const Icon(Icons.crop_free),
+                    label: const Text('Set corners manually'),
+                  ),
+              ],
             ),
           ],
         ),
       ),
+    );
+  }
+
+  Widget _buildFailureEditor() {
+    return Column(
+      children: [
+        Expanded(
+          child: Padding(
+            padding: const EdgeInsets.all(20),
+            child: Container(
+              clipBehavior: Clip.antiAlias,
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: Theme.of(context).dividerColor),
+              ),
+              child: QuadEditor(
+                imageBytes: _outcome.originalJpeg!,
+                imageSize: Size(
+                  _outcome.originalWidth.toDouble(),
+                  _outcome.originalHeight.toDouble(),
+                ),
+                initialQuad: _insetQuad(),
+                busy: _busy,
+                showApplyWhenClean: true,
+                onApply: (quad) => _rescanWith(quad, _outcome.rotation),
+              ),
+            ),
+          ),
+        ),
+      ],
     );
   }
 }
